@@ -17,7 +17,7 @@ class DuplicateScanner:
                  excluded_folders: list[str] | None = None, excluded_extensions: list[str] | None = None,
                  min_size: int = 1, workers: int = 4, algorithm: str = "sha256", include_hidden: bool = False,
                  progress: Progress | None = None, cancel_event: threading.Event | None = None,
-                 cache: HashCache | None = None):
+                 cache: HashCache | None = None, backup_name: str = "backup_deleted"):
         self.roots = [str(Path(x).resolve()) for x in roots if x and Path(x).is_dir()]
         self.resolver = PriorityResolver(keep_folder, priority_folders)
         self.excluded_folders = [os.path.normcase(str(Path(x).resolve())) for x in (excluded_folders or []) if x]
@@ -25,6 +25,7 @@ class DuplicateScanner:
         self.min_size = max(0, int(min_size))
         self.workers = max(1, int(workers))
         self.include_hidden = include_hidden
+        self.backup_name = (backup_name or "backup_deleted").casefold()
         self.progress = progress or (lambda *_: None)
         self.cancel = cancel_event or threading.Event()
         self.engine = HashEngine(algorithm, cache or HashCache(), self.cancel)
@@ -36,7 +37,8 @@ class DuplicateScanner:
 
     def _skip_dir(self, path: str) -> bool:
         name = os.path.basename(path)
-        if name.casefold() in {"backup_deleted", ".git", "__pycache__"}:
+        # پوشهٔ پشتیبان هرگز اسکن نمی‌شود، حتی اگر کاربر نامش را عوض کرده باشد.
+        if name.casefold() in {self.backup_name, "backup_deleted", ".git", "__pycache__"}:
             return True
         if not self.include_hidden and name.startswith("."):
             return True
@@ -111,7 +113,8 @@ class DuplicateScanner:
                 exact[(item.size, digest)].append(FileInfo(item.path, item.size, item.modified_ns, item.priority, digest))
         groups = [DuplicateGroup(sorted(group, key=lambda x: (x.priority, len(x.path), x.modified_ns, x.path.casefold())))
                   for group in exact.values() if len(group) > 1]
-        groups.sort(key=lambda g: (g.keeper.priority, -g.keeper.size, g.keeper.path.casefold()))
+        # گروه‌هایی که انتقالشان خودکار است اول نمایش داده می‌شوند.
+        groups.sort(key=lambda g: (0 if g.auto_removals else 1, -g.files[0].size, g.keeper.path.casefold()))
         similar = find_similar(files, similarity_threshold) if detect_similar_names else []
         elapsed = time.perf_counter() - started
         self.progress(100, "اسکن کامل شد")

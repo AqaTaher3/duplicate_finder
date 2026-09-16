@@ -34,3 +34,28 @@ class HashCache:
         db.execute("INSERT OR REPLACE INTO hashes(path,size,mtime_ns,algorithm,digest) VALUES(?,?,?,?,?)",
                    (path, size, mtime_ns, algorithm, digest))
         db.commit()
+
+    def forget(self, paths) -> None:
+        """حذف رکورد فایل\u200cهایی که جابه\u200cجا یا پاک شده\u200cاند."""
+        db = self._db()
+        db.executemany("DELETE FROM hashes WHERE path=?", [(p,) for p in paths])
+        db.commit()
+
+    def purge_missing(self) -> int:
+        """رکوردهای مربوط به مسیرهایی که دیگر وجود ندارند را پاک می\u200cکند."""
+        import os
+        db = self._db()
+        rows = [r[0] for r in db.execute("SELECT path FROM hashes").fetchall()]
+        gone = [p for p in rows if not os.path.exists(p)]
+        if gone:
+            db.executemany("DELETE FROM hashes WHERE path=?", [(p,) for p in gone])
+            db.commit()
+        return len(gone)
+
+    def clear(self) -> int:
+        """کل کش را خالی می\u200cکند."""
+        db = self._db()
+        count = db.execute("SELECT COUNT(*) FROM hashes").fetchone()[0]
+        db.execute("DELETE FROM hashes")
+        db.commit()
+        return count

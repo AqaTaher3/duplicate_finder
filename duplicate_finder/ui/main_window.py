@@ -3,9 +3,11 @@ import os, queue, subprocess, sys, threading, tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from duplicate_finder.core import (Cancelled, DuplicateScanner, PriorityResolver,
-                                   delete_empty_folders, move_to_backup, restore_moves)
+                                   delete_empty_folders, move_to_backup, restore_moves,
+                                   verify_before_move, build_transfer_report,
+                                   format_transfer_report, save_transfer_report)
 from duplicate_finder.models import DuplicateGroup, ScanResult
-from duplicate_finder.services import AppConfig
+from duplicate_finder.services import AppConfig, HashCache
 from .settings_dialog import SettingsDialog
 
 class MainWindow(tk.Tk):
@@ -22,6 +24,8 @@ class MainWindow(tk.Tk):
         self.last_moves: list[tuple[str, str]] = []
         self.result: ScanResult | None = None
         self.last_scan_roots: list[str] = []
+        self.last_priority_folders: list[str] = []
+        self.active_tree: ttk.Treeview | None = None
         self._build(); self.after(100, self._poll)
 
     def _build(self):
@@ -37,20 +41,18 @@ class MainWindow(tk.Tk):
 
         special = ttk.LabelFrame(outer, text="پوشه‌های ویژه", padding=8); special.pack(fill="x", pady=8)
         self.keep_var = tk.StringVar(value=self.cfg.keep_folder)
-        priority_value = (
-            self.cfg.priority_folders[0]
-            if self.cfg.priority_folders
-            else ""
-        )
-        self.priority_var = tk.StringVar(value=priority_value)
+        stored = list(self.cfg.priority_folders) + ["", "", ""]
+        self.priority_vars = [tk.StringVar(value=stored[i]) for i in range(3)]
 
         self._folder_row(special, 0, "Keep (محافظت مطلق)", self.keep_var)
-        self._folder_row(special, 1, "PriorityFolder", self.priority_var)
+        for index, variable in enumerate(self.priority_vars):
+            self._folder_row(special, index + 1, f"PriorityFolder {index + 1} (انتقال زودتر)", variable)
 
         commands = ttk.Frame(outer); commands.pack(fill="x", pady=(0, 8))
         self.scan_btn = ttk.Button(commands, text="شروع اسکن", command=self.start_scan); self.scan_btn.pack(side="left")
         self.cancel_btn = ttk.Button(commands, text="توقف", state="disabled", command=self.cancel_scan); self.cancel_btn.pack(side="left", padx=5)
-        ttk.Button(commands, text="انتخاب پیشنهادی", command=self.select_suggested).pack(side="left", padx=5)
+        ttk.Button(commands, text="انتخاب خودکار", command=self.select_auto).pack(side="left", padx=5)
+        ttk.Button(commands, text="انتخاب نیازمند تأیید", command=self.select_manual).pack(side="left", padx=5)
         ttk.Button(commands, text="انتقال به پشتیبان", command=self.remove_selected).pack(side="left", padx=5)
         self.undo_btn = ttk.Button(commands, text="بازگردانی آخرین عملیات", command=self.undo, state="disabled"); self.undo_btn.pack(side="left", padx=5)
         ttk.Button(commands, text="تنظیمات", command=lambda: SettingsDialog(self, self.cfg)).pack(side="right")
@@ -69,6 +71,7 @@ class MainWindow(tk.Tk):
         ttk.Button(bottom, text="بازکردن فایل", command=self.open_selected).pack(side="left")
         ttk.Button(bottom, text="بازکردن پوشه", command=self.open_parent).pack(side="left", padx=5)
         ttk.Button(bottom, text="حذف پوشه‌های خالی", command=self.remove_empty).pack(side="right")
+        ttk.Button(bottom, text="پاک‌کردن کش هش", command=self.clear_cache).pack(side="right", padx=5)
 
     def _folder_row(self, parent, row, label, variable):
         ttk.Label(parent, text=label, width=22).grid(row=row, column=0, sticky="w", pady=3)
@@ -85,6 +88,8 @@ class MainWindow(tk.Tk):
         for col, label, width in zip(cols, labels, widths): tree.heading(col, text=label); tree.column(col, width=width, anchor="w")
         tree.column("#0", width=70); tree.pack(fill="both", expand=True)
         tree.bind("<Double-1>", lambda _e: self.open_selected())
+        tree.bind("<Button-1>", lambda _e, t=tree: self._mark_active(t), add="+")
+        tree.bind("<FocusIn>", lambda _e, t=tree: self._mark_active(t), add="+")
         return tree
 
     def add_folder(self):
@@ -92,6 +97,9 @@ class MainWindow(tk.Tk):
         if p and p not in self.folder_list.get(0, "end"): self.folder_list.insert("end", p)
     def remove_folder(self):
         for i in reversed(self.folder_list.curselection()): self.folder_list.delete(i)
+    def priority_folders(self) -> list[str]:
+        return [v.get().strip() for v in self.priority_vars if v.get().strip()]
+
     def pick_special(self, variable):
         p = filedialog.askdirectory(parent=self)
         if p: variable.set(p)
@@ -105,6 +113,7 @@ class MainWindow(tk.Tk):
             )
 
         self.last_scan_roots = roots.copy()
+        self.last_priority_folders = self.priority_folders()
         self.cancel_event.clear()
         self.scan_btn.config(state="disabled")
         self.cancel_btn.config(state="normal")
@@ -113,10 +122,11 @@ class MainWindow(tk.Tk):
 
     def _scan_worker(self, roots):
         try:
-            scanner = DuplicateScanner(roots, keep_folder=self.keep_var.get(), priority_folders=[self.priority_var.get()],
+            scanner = DuplicateScanner(roots, keep_folder=self.keep_var.get(), priority_folders=self.priority_folders(),
                 excluded_folders=self.cfg.excluded_folders, excluded_extensions=self.cfg.excluded_extensions,
                 min_size=self.cfg.min_size_bytes, workers=self.cfg.workers, algorithm=self.cfg.hash_algorithm,
-                include_hidden=self.cfg.include_hidden, progress=lambda p,m: self.events.put(("progress",p,m)), cancel_event=self.cancel_event)
+                include_hidden=self.cfg.include_hidden, backup_name=self.cfg.backup_folder_name,
+                progress=lambda p,m: self.events.put(("progress",p,m)), cancel_event=self.cancel_event)
             result = scanner.scan(self.similar_var.get(), self.cfg.similar_name_threshold)
             self.events.put(("done", result))
         except Cancelled: self.events.put(("cancelled",))
@@ -135,43 +145,88 @@ class MainWindow(tk.Tk):
         self.after(100, self._poll)
     def _idle(self): self.scan_btn.config(state="normal"); self.cancel_btn.config(state="disabled")
     def _clear(self):
-        self.row_paths.clear()
+        self.row_paths.clear(); self.active_tree = None
         for tree in (self.exact_tree, self.similar_tree):
             for item in tree.get_children(): tree.delete(item)
         self.log.config(state="normal"); self.log.delete("1.0", "end"); self.log.config(state="disabled")
 
     def _show(self, result: ScanResult):
         self.result = result; self._fill(self.exact_tree, result.duplicate_groups); self._fill(self.similar_tree, result.similar_groups)
+        auto = sum(len(g.auto_removals) for g in result.duplicate_groups)
+        manual = sum(len(g.manual_removals) for g in result.duplicate_groups)
         reclaim = sum(sum(x.size for x in g.suggested_removals) for g in result.duplicate_groups)
-        self.status.set(f"{len(result.duplicate_groups):,} گروه دقیق | {len(result.similar_groups):,} مشابه | قابل آزادسازی: {self.fmt_size(reclaim)}")
+        self.status.set(f"{len(result.duplicate_groups):,} گروه دقیق | {len(result.similar_groups):,} مشابه | "
+                        f"خودکار: {auto:,} | نیازمند تأیید: {manual:,} | قابل آزادسازی: {self.fmt_size(reclaim)}")
         self._log(f"فایل‌ها: {result.scanned_files:,}\nکاندیدها: {result.candidate_files:,}\nکش: {result.cache_hits:,}\nزمان: {result.elapsed_seconds:.2f} ثانیه\nخطاها: {len(result.errors):,}")
         if result.errors: self._log("\n".join(result.errors[:500]))
 
     def _fill(self, tree, groups: list[DuplicateGroup]):
+        count = len(self.last_priority_folders)
         for index, group in enumerate(groups, 1):
             parent = tree.insert("", "end", text=f"#{index}", values=("", f"{len(group.files)} فایل", self.fmt_size(group.files[0].size), "", ""))
             keeper = group.keeper.path
-            protected_paths = {f.path for f in group.files if f.protected}
+            auto = {f.path for f in group.auto_removals}
+            manual = {f.path for f in group.manual_removals}
             for info in group.files:
-                if info.protected: status, tag, pr = "Keep — محافظت‌شده", "keep", "Keep"
-                elif protected_paths: status, tag, pr = "تکراری", "duplicate", info.priority + 1 if info.priority < 999 else "-"
-                elif info.path == keeper: status, tag, pr = "نگه‌دار", "keep", info.priority + 1 if info.priority < 999 else "-"
-                else: status, tag, pr = ("تکراری" if group.exact else "بررسی"), "duplicate", info.priority + 1 if info.priority < 999 else "-"
-                iid = tree.insert(parent, "end", values=(status, Path(info.path).name, self.fmt_size(info.size), pr, info.path), tags=(tag,))
+                label = PriorityResolver.rank_label(info.priority, count)
+                if info.protected:
+                    status, tag = "Keep — محافظت‌شده", "keep"
+                elif info.path in auto:
+                    status, tag = "انتقال خودکار", "auto"
+                elif info.path in manual:
+                    status, tag = ("نیازمند تأیید" if group.exact else "بررسی"), "manual"
+                elif info.path == keeper:
+                    status, tag = "نگه‌دار", "keep"
+                else:
+                    status, tag = "—", "keep"
+                iid = tree.insert(parent, "end", values=(status, Path(info.path).name, self.fmt_size(info.size), label, info.path), tags=(tag,))
                 self.row_paths[iid] = info.path
             tree.item(parent, open=True)
-        tree.tag_configure("keep", background="#e9f7ec"); tree.tag_configure("duplicate", background="#fff0f0")
+        tree.tag_configure("keep", background="#e9f7ec")
+        tree.tag_configure("auto", background="#ffe3e3")
+        tree.tag_configure("manual", background="#fff6e0")
 
     def _active_tree(self):
-        return self.similar_tree if self.focus_get() is self.similar_tree else self.exact_tree
+        """آخرین درختی که کاربر واقعاً در آن انتخاب کرده است.
+
+        از focus_get() استفاده نمی\u200cکنیم چون با کلیک روی دکمه، فوکوس به خود
+        دکمه منتقل می\u200cشود و همیشه exact_tree برمی\u200cگشت.
+        """
+        return self.active_tree or self.exact_tree
+
+    def _mark_active(self, tree):
+        """یک درخت فعال می\u200cشود و انتخاب درخت دیگر پاک می\u200cشود تا انتخاب کهنه نماند."""
+        if self.active_tree is tree:
+            return
+        self.active_tree = tree
+        for other in (self.exact_tree, self.similar_tree):
+            if other is not tree:
+                other.selection_remove(*other.selection())
+
     def selected_paths(self):
-        tree = self._active_tree(); return [self.row_paths[i] for i in tree.selection() if i in self.row_paths]
-    def select_suggested(self):
-        if not self.result: return
-        paths = {f.path for group in self.result.duplicate_groups for f in group.suggested_removals}
+        tree = self._active_tree()
+        return [self.row_paths[i] for i in tree.selection() if i in self.row_paths]
+    def _select_paths(self, paths: set[str]):
+        self._mark_active(self.exact_tree)
         ids = [iid for iid, p in self.row_paths.items() if p in paths and self.exact_tree.exists(iid)]
         self.exact_tree.selection_set(ids)
-        if ids: self.exact_tree.focus(ids[0]); self.exact_tree.see(ids[0])
+        if ids:
+            self.exact_tree.focus(ids[0]); self.exact_tree.see(ids[0])
+        return len(ids)
+
+    def select_auto(self):
+        """نسخه‌های داخل priority_folders و مواردی که قانون keep تکلیفشان را روشن کرده."""
+        if not self.result: return
+        paths = {f.path for group in self.result.duplicate_groups for f in group.auto_removals}
+        count = self._select_paths(paths)
+        self.status.set(f"{count:,} فایل با انتقال خودکار انتخاب شد")
+
+    def select_manual(self):
+        """نسخه‌های تکراری در جاهای دیگر که انتخابشان با کاربر است."""
+        if not self.result: return
+        paths = {f.path for group in self.result.duplicate_groups for f in group.manual_removals}
+        count = self._select_paths(paths)
+        self.status.set(f"{count:,} فایل نیازمند تأیید انتخاب شد")
 
     def remove_selected(self):
         paths = self.selected_paths()
@@ -183,7 +238,7 @@ class MainWindow(tk.Tk):
 
         resolver = PriorityResolver(
             self.keep_var.get(),
-            [self.priority_var.get()],
+            self.priority_folders(),
         )
 
         protected = [path for path in paths if resolver.is_protected(path)]
@@ -191,6 +246,24 @@ class MainWindow(tk.Tk):
             return messagebox.showwarning(
                 "Keep",
                 "فایل‌های داخل Keep محافظت شده‌اند و منتقل نمی‌شوند.",
+            )
+
+        from_similar = self._active_tree() is self.similar_tree
+        if from_similar and not messagebox.askyesno(
+            "هشدار — نام مشابه",
+            "این فایل\u200cها از تب «نام مشابه» انتخاب شده\u200cاند.\n"
+            "شباهت اینجا فقط بر اساس *نام* است و محتوای فایل\u200cها مقایسه نشده.\n\n"
+            "یعنی ممکن است اصلاً تکراری نباشند. ادامه می\u200cدهی؟",
+        ):
+            return
+
+        emptied = self._groups_left_empty(set(paths))
+        if emptied:
+            preview = "\n".join(emptied[:5])
+            return messagebox.showerror(
+                "همهٔ نسخه‌ها انتخاب شده",
+                f"در {len(emptied)} گروه، تمام نسخه‌های فایل انتخاب شده‌اند.\n"
+                f"حداقل یک نسخه باید باقی بماند. نمونه:\n\n{preview}",
             )
 
         # ابتدا از پوشه‌های فعلی UI استفاده می‌کنیم. اگر کاربر بعد از اسکن
@@ -210,6 +283,24 @@ class MainWindow(tk.Tk):
                 f"پوشه اصلی وجود ندارد یا قابل دسترسی نیست:\n{backup_root}",
             )
 
+        self.status.set("در حال تأیید تکراری بودن با هش تازه...")
+        self.update_idletasks()
+        groups = self.result.duplicate_groups if self.result else []
+        problems = verify_before_move(paths, groups, self.cfg.hash_algorithm) if not from_similar else []
+        self.status.set("آماده")
+        if problems:
+            preview = "\n".join(f"• {Path(p).name} — {why}" for p, why in problems[:6])
+            if not messagebox.askyesno(
+                "تأیید نشد",
+                f"{len(problems)} فایل از {len(paths)} فایل انتخاب\u200cشده تأیید نشدند:\n\n{preview}\n\n"
+                "این فایل\u200cها منتقل نخواهند شد. با بقیه ادامه می\u200cدهی؟",
+            ):
+                return
+            blocked = {p for p, _ in problems}
+            paths = [p for p in paths if p not in blocked]
+            if not paths:
+                return messagebox.showinfo("انتقال", "فایلی برای انتقال باقی نماند.")
+
         if not messagebox.askyesno(
             "تأیید",
             f"{len(paths)} فایل به پوشه پشتیبان منتقل شود؟\n\n"
@@ -223,14 +314,44 @@ class MainWindow(tk.Tk):
             self.cfg.backup_folder_name,
             resolver,
         )
+        if moved:
+            try:
+                HashCache().forget([original for original, _ in moved])
+            except Exception as exc:
+                self._log(f"پاک\u200cسازی کش ناموفق: {exc}")
         self.last_moves = moved; self.undo_btn.config(state="normal" if moved else "disabled")
-        messagebox.showinfo("نتیجه", f"{len(moved)} فایل منتقل شد.\nخطا: {len(errors)}")
+
+        report_note = ""
+        if moved and self.result:
+            rows = build_transfer_report(moved, self.result.duplicate_groups)
+            text = format_transfer_report(rows)
+            self._log(text)
+            try:
+                report_dir = Path(backup_root) / self.cfg.backup_folder_name
+                report_path = save_transfer_report(text, report_dir)
+                report_note = f"\n\nگزارش کامل ذخیره شد در:\n{report_path}"
+            except Exception as exc:
+                self._log(f"ذخیرهٔ گزارش ناموفق: {exc}")
+
+        messagebox.showinfo("نتیجه", f"{len(moved)} فایل منتقل شد.\nخطا: {len(errors)}{report_note}")
         if errors: self._log("\n".join(errors))
         for iid, path in list(self.row_paths.items()):
             if any(path == original for original, _ in moved):
                 for tree in (self.exact_tree, self.similar_tree):
                     if tree.exists(iid): tree.delete(iid)
                 self.row_paths.pop(iid, None)
+
+    def _groups_left_empty(self, selected: set[str]) -> list[str]:
+        """گروه‌هایی که با این انتخاب هیچ نسخه‌ای از فایل باقی نمی‌ماند."""
+        if not self.result:
+            return []
+        blocked = []
+        for group in self.result.duplicate_groups + self.result.similar_groups:
+            if not any(f.path in selected for f in group.files):
+                continue
+            if not group.survivors(selected):
+                blocked.append(Path(group.files[0].path).name)
+        return blocked
 
     def undo(self):
         if not self.last_moves: return
@@ -253,6 +374,20 @@ class MainWindow(tk.Tk):
             "پوشه‌های خالی",
             f"{n} پوشه خالی حذف شد.",
         )
+
+    def clear_cache(self):
+        """کل کش هش را خالی می\u200cکند تا اسکن بعدی همه چیز را از نو بخواند."""
+        if not messagebox.askyesno(
+            "کش هش",
+            "کل کش هش پاک شود؟\n"
+            "اسکن بعدی کندتر خواهد بود چون همهٔ فایل\u200cها دوباره هش می\u200cشوند.",
+        ):
+            return
+        try:
+            count = HashCache().clear()
+        except Exception as exc:
+            return messagebox.showerror("کش هش", str(exc))
+        messagebox.showinfo("کش هش", f"{count:,} رکورد پاک شد.")
 
     def open_selected(self):
         paths = self.selected_paths()
@@ -278,4 +413,4 @@ class MainWindow(tk.Tk):
         return f"{value:.1f} PB"
     def close(self):
         self.cancel_event.set(); self.cfg.scan_folders = list(self.folder_list.get(0, "end")); self.cfg.keep_folder = self.keep_var.get()
-        self.cfg.priority_folders = [self.priority_var.get()]; self.cfg.detect_similar_names = self.similar_var.get(); self.cfg.window_geometry = self.geometry(); self.cfg.save(); self.destroy()
+        self.cfg.priority_folders = [v.get() for v in self.priority_vars]; self.cfg.detect_similar_names = self.similar_var.get(); self.cfg.window_geometry = self.geometry(); self.cfg.save(); self.destroy()
