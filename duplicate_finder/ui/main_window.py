@@ -203,7 +203,6 @@ class MainWindow(tk.Tk):
                 "هیچ پوشه اصلی برای ساخت backup_deleted مشخص نیست.\n"
                 "ابتدا حداقل یک پوشه اسکن اضافه کن و دوباره اسکن را اجرا کن.",
             )
-
         backup_root = roots[0]
         if not Path(backup_root).is_dir():
             return messagebox.showerror(
