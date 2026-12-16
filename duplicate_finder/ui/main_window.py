@@ -56,6 +56,12 @@ class MainWindow(tk.Tk):
         self._folder_row(special, 1, "PriorityFolder (انتقال زودتر)", self.priority_var)
         self._folder_row(special, 2, "مقصد انتقال فایل‌های تکراری", self.destination_var)
 
+        self.live = tk.BooleanVar(value=False)
+        self.live_count = 0
+        self.scanning = False
+        ttk.Checkbutton(special, text="انتقال فوری تکراری‌های PriorityFolder هنگام اسکن",
+                        variable=self.live).grid(row=3, column=1, sticky="w")
+        self.special = special
         commands = ttk.Frame(outer); commands.pack(fill="x", pady=(0, 8))
         self.scan_btn = ttk.Button(commands, text="شروع اسکن", command=self.start_scan); self.scan_btn.pack(side="left")
         self.cancel_btn = ttk.Button(commands, text="توقف", state="disabled", command=self.cancel_scan); self.cancel_btn.pack(side="left", padx=5)
@@ -203,6 +209,27 @@ class MainWindow(tk.Tk):
             destination = self.destination(roots)
         except (ValueError, OSError, RuntimeError) as exc:
             return messagebox.showwarning("مقصد انتقال", str(exc))
+        live = self.live.get()
+        if live:
+            priority = self.priority_var.get().strip()
+            folder = Path(priority).resolve()
+            if (not priority or not folder.is_dir() or folder.is_relative_to(destination)
+                    or not any(folder.is_relative_to(Path(r).resolve()) for r in roots)):
+                return messagebox.showwarning("PriorityFolder", "پوشهٔ اولویت را در مسیر اسکن و بیرون مقصد انتخاب کنید.")
+            keep = self.keep_var.get().strip()
+            if keep and (not Path(keep).is_dir() or folder.is_relative_to(Path(keep).resolve())):
+                return messagebox.showwarning("Keep", "مسیر Keep نامعتبر است یا پوشهٔ اولویت را شامل می‌شود.")
+            if not messagebox.askyesno("انتقال فوری",
+                    f"نسخه‌های تکراری دقیق از این پوشه و زیرپوشه‌هایش هنگام اسکن منتقل شوند؟\n{folder}\n"
+                    f"مقصد: {destination}\nاگر همهٔ نسخه‌ها در پوشهٔ اولویت باشند یکی می‌ماند.\n"
+                    "توقف، انتقال‌های انجام‌شده را برنمی‌گرداند. بازگردانی در همین نشست در دسترس است.",
+                    default="no"):
+                return
+        self.scanning = True
+        self.live_count = 0
+        self.undo_btn.config(state="disabled")
+        for widget in self.special.winfo_children():
+            widget.state(["disabled"])
         self.last_scan_roots = roots.copy()
         self.last_priority_folders = self.priority_folders()
         self.cancel_event.clear()
@@ -210,17 +237,19 @@ class MainWindow(tk.Tk):
         self.cancel_btn.config(state="normal")
         self.progress["value"] = 0; self._clear(); self.status.set("شروع اسکن...")
         self.cfg.media = self.media.get()
-        args = (roots, self.keep_var.get(), self.last_priority_folders, self.similar_var.get(), self.cfg.media, destination)
+        args = (roots, self.keep_var.get().strip(), self.last_priority_folders, self.similar_var.get(), self.cfg.media, destination, live)
         threading.Thread(target=self._scan_worker, args=args, daemon=True).start()
 
-    def _scan_worker(self, roots, keep, priority, names, media, destination):
+    def _scan_worker(self, roots, keep, priority, names, media, destination, live=False):
         try:
             scanner = DuplicateScanner(roots, keep_folder=keep, priority_folders=priority,
                 excluded_folders=[*self.cfg.excluded_folders, str(destination)], excluded_extensions=self.cfg.excluded_extensions,
                 min_size=self.cfg.min_size_bytes, workers=self.cfg.workers, algorithm=self.cfg.hash_algorithm,
                 include_hidden=self.cfg.include_hidden, backup_name=self.cfg.backup_folder_name,
                 progress=lambda p,m: self.events.put(("progress",p,m)), cancel_event=self.cancel_event)
-            result = scanner.scan(names, self.cfg.similar_name_threshold, media)
+            result = scanner.scan(names, self.cfg.similar_name_threshold, media,
+                                  live_destination=destination if live else None,
+                                  on_move=lambda pair: self.events.put(("moved", pair)))
             self.events.put(("done", result))
         except Cancelled: self.events.put(("cancelled",))
         except Exception as exc: self.events.put(("error", str(exc)))
@@ -231,12 +260,28 @@ class MainWindow(tk.Tk):
             while True:
                 event = self.events.get_nowait()
                 if event[0] == "progress": self.progress["value"] = event[1]; self.status.set(event[2])
+                elif event[0] == "moved":
+                    if not self.live_count:
+                        self.last_moves = []
+                    self.last_moves.append(event[1])
+                    self.live_count += 1
+                    self.summary.set(f"منتقل شد: {self.live_count:,}")
+                    self._log(f"{event[1][0]} → {event[1][1]}")
                 elif event[0] == "done": self._show(event[1]); self._idle()
                 elif event[0] == "cancelled": self.status.set("اسکن متوقف شد"); self._idle()
                 elif event[0] == "error": messagebox.showerror("خطا", event[1]); self._idle()
         except queue.Empty: pass
         self.after(100, self._poll)
-    def _idle(self): self.scan_btn.config(state="normal"); self.cancel_btn.config(state="disabled")
+    def _idle(self):
+        self.scanning = False
+        for widget in self.special.winfo_children():
+            widget.state(["!disabled"])
+        self.scan_btn.config(state="normal")
+        self.cancel_btn.config(state="disabled")
+        self.undo_btn.config(state="normal" if self.last_moves else "disabled")
+        if self.live_count:
+            self.summary.set(f"منتقل شد: {self.live_count:,}  •  بازگردانی در همین نشست")
+
     def _clear(self):
         self.result = None
         self.summary.set("")
@@ -446,6 +491,7 @@ class MainWindow(tk.Tk):
             self._log("\n".join(errors))
         messagebox.showinfo("بازگردانی", f"{restored} فایل بازگردانده شد.\nخطا: {len(errors)}")
     def remove_empty(self):
+        if self.scanning: return
         roots = list(self.folder_list.get(0, "end")) or self.last_scan_roots
         if not roots:
             return messagebox.showwarning(
@@ -500,6 +546,10 @@ class MainWindow(tk.Tk):
             value /= 1024
         return f"{value:.1f} PB"
     def close(self):
+        if self.scanning and self.live.get():
+            self.cancel_scan()
+            self.status.set("در حال توقف امن… پس از توقف می‌توانید برنامه را ببندید.")
+            return
         self.cancel_event.set(); self.cfg.scan_folders = list(self.folder_list.get(0, "end")); self.cfg.keep_folder = self.keep_var.get()
         self.cfg.transfer_folder = self.destination_var.get().strip()
         self.cfg.priority_folders = self.priority_folders(); self.cfg.detect_similar_names = self.similar_var.get(); self.cfg.window_geometry = self.geometry(); self.cfg.save(); self.destroy()

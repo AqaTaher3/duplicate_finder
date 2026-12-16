@@ -84,7 +84,7 @@ class DuplicateScanner:
                         self.errors.append(f"{path}: {exc}")
         return files
 
-    def _parallel(self, items: list[FileInfo], method, start: int, span: int, label: str) -> dict[str, str]:
+    def _parallel(self, items: list[FileInfo], method, start: int, span: int, label: str, accept=None) -> dict[str, str]:
         output: dict[str, str] = {}
         total = max(1, len(items))
         with ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="duplicate-hash") as executor:
@@ -93,7 +93,8 @@ class DuplicateScanner:
             while batch := list(islice(pending, self.workers * 16)):
                 self._check()
                 futures = {executor.submit(method, item): item for item in batch}
-                for future in as_completed(futures):
+                # Ordered consumption preserves the preferred survivor during live transfers.
+                for future in (futures if accept else as_completed(futures)):
                     self._check()
                     item = futures[future]
                     try:
@@ -102,33 +103,78 @@ class DuplicateScanner:
                         raise
                     except Exception as exc:
                         self.errors.append(f"{item.path}: {exc}")
+                    else:
+                        if accept:
+                            accept(item, output[item.path])
                     done += 1
                 self.progress(start + int(span * done / total), f"{label}: {done:,}/{total:,}")
         return output
 
-    def scan(self, detect_similar_names: bool = True, similarity_threshold: float = .86, media=False) -> ScanResult:
+    def scan(self, detect_similar_names: bool = True, similarity_threshold: float = .86, media=False, *, live_destination=None, on_move=None) -> ScanResult:
         self.errors = []
         started = time.perf_counter()
         self.progress(1, "در حال خواندن پوشه‌ها...")
+        live = None
+        if live_destination:
+            from .live import LiveTransfer
+            live = LiveTransfer(self, live_destination, on_move or (lambda move: None))
+            if any(Path(root).is_relative_to(live.destination) for root in self.roots):
+                raise ValueError("مقصد انتقال شامل پوشهٔ اسکن است")
+            self.excluded_folders.append(os.path.normcase(str(live.destination)))
         files = self.enumerate_files()
+        scanned = len(files)
         self.progress(15, f"{len(files):,} فایل پیدا شد")
         by_size: dict[int, list[FileInfo]] = defaultdict(list)
         for item in files:
             by_size[item.size].append(item)
         candidates = [x for group in by_size.values() if len(group) > 1 for x in group]
-        quick = self._parallel(candidates, self.engine.quick, 15, 25, "بررسی سریع") if candidates else {}
-        quick_groups: dict[tuple[int, str], list[FileInfo]] = defaultdict(list)
-        for item in candidates:
-            digest = quick.get(item.path)
-            if digest:
-                quick_groups[(item.size, digest)].append(item)
-        full_candidates = [x for group in quick_groups.values() if len(group) > 1 for x in group]
-        full = self._parallel(full_candidates, self.engine.full, 40, 50, "هش کامل") if full_candidates else {}
-        exact: dict[tuple[int, str], list[FileInfo]] = defaultdict(list)
-        for item in full_candidates:
-            digest = full.get(item.path)
-            if digest:
-                exact[(item.size, digest)].append(FileInfo(item.path, item.size, item.modified_ns, item.priority, digest))
+        exact = defaultdict(list)
+        total = max(1, len(candidates))
+        processed = 0
+
+        def process(items, transfer):
+            nonlocal processed
+            if not items:
+                return
+            start = 15 + 75 * processed // total
+            processed += len(items)
+            end = 15 + 75 * processed // total
+            split = start + (end - start) // 3
+            quick = self._parallel(items, self.engine.quick, start, split - start, "بررسی سریع")
+            buckets = defaultdict(list)
+            for item in items:
+                if item.path in quick:
+                    buckets[item.size, quick[item.path]].append(item)
+            full_items = [f for group in buckets.values() if len(group) > 1 for f in group]
+            if not full_items:
+                return
+            full = self._parallel(full_items, self.engine.full, split, end - split,
+                                  "هش اولویت‌دار" if transfer else "هش کامل",
+                                  transfer.accept if transfer else None)
+            for item in full_items:
+                digest = full.get(item.path)
+                if digest and not (transfer and item.path in transfer.moved):
+                    exact[item.size, digest].append(FileInfo(item.path, item.size, item.modified_ns,
+                                                             item.priority, digest))
+
+        if live:
+            # Keep each size together so a later batch cannot contain a better keeper.
+            batch, rest = [], []
+            for group in by_size.values():
+                if len(group) < 2:
+                    continue
+                if any(f.in_priority_folder for f in group):
+                    batch.extend(sorted(group, key=DuplicateGroup._order))
+                    if len(batch) >= self.workers * 8:
+                        process(batch, live)
+                        batch = []
+                else:
+                    rest.extend(group)
+            process(batch, live)
+            process(rest, None)
+            files = [f for f in files if f.path not in live.moved]
+        else:
+            process(candidates, None)
         groups = [DuplicateGroup(sorted(group, key=lambda x: (x.priority, len(x.path), x.modified_ns, x.path.casefold())))
                   for group in exact.values() if len(group) > 1]
         # گروه‌هایی که انتقالشان خودکار است اول نمایش داده می‌شوند.
@@ -143,5 +189,5 @@ class DuplicateScanner:
         elapsed = time.perf_counter() - started
         self.progress(100, "اسکن کامل شد")
         self.logger.info("scan files=%s exact_groups=%s similar_groups=%s errors=%s elapsed=%.2f",
-                         len(files), len(groups), len(similar), len(self.errors), elapsed)
-        return ScanResult(groups, similar, len(files), len(candidates), self.engine.cache_hits, self.errors, elapsed, visual)
+                         scanned, len(groups), len(similar), len(self.errors), elapsed)
+        return ScanResult(groups, similar, scanned, len(candidates), self.engine.cache_hits, self.errors, elapsed, visual)
