@@ -1,5 +1,6 @@
 from __future__ import annotations
 import os, threading, time
+from stat import S_ISREG
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -35,12 +36,12 @@ class DuplicateScanner:
     def _check(self):
         self.engine.check()
 
-    def _skip_dir(self, path: str) -> bool:
+    def _skip_dir(self, path: str, *, check_hidden: bool = True) -> bool:
         name = os.path.basename(path)
         # پوشهٔ پشتیبان هرگز اسکن نمی‌شود، حتی اگر کاربر نامش را عوض کرده باشد.
         if name.casefold() in {self.backup_name, "backup_deleted", ".git", "__pycache__"}:
             return True
-        if not self.include_hidden and name.startswith("."):
+        if check_hidden and not self.include_hidden and name.startswith("."):
             return True
         normalized = os.path.normcase(os.path.abspath(path))
         return any(normalized == x or normalized.startswith(x + os.sep) for x in self.excluded_folders)
@@ -48,8 +49,18 @@ class DuplicateScanner:
     def enumerate_files(self) -> list[FileInfo]:
         files: list[FileInfo] = []
         seen: set[str] = set()
+        def record_error(exc: OSError) -> None:
+            self.errors.append(str(exc))
+
         for root in self.roots:
-            for current, dirs, names in os.walk(root, followlinks=False):
+            self._check()
+            # Direct selection must respect backup and exclusion boundaries.
+            # Hidden ancestors outside the selected root are allowed.
+            selected = Path(root)
+            if any(self._skip_dir(str(folder), check_hidden=False)
+                   for folder in (selected, *selected.parents)):
+                continue
+            for current, dirs, names in os.walk(root, followlinks=False, onerror=record_error):
                 self._check()
                 dirs[:] = [d for d in dirs if not self._skip_dir(os.path.join(current, d))]
                 for name in names:
@@ -64,8 +75,8 @@ class DuplicateScanner:
                         if real in seen:
                             continue
                         seen.add(real)
-                        stat = os.stat(path)
-                        if stat.st_size < self.min_size:
+                        stat = os.stat(path, follow_symlinks=False)
+                        if not S_ISREG(stat.st_mode) or stat.st_size < self.min_size:
                             continue
                         files.append(FileInfo(path, stat.st_size, stat.st_mtime_ns, self.resolver.value(path)))
                     except OSError as exc:
@@ -90,6 +101,7 @@ class DuplicateScanner:
         return output
 
     def scan(self, detect_similar_names: bool = True, similarity_threshold: float = .86) -> ScanResult:
+        self.errors = []
         started = time.perf_counter()
         self.progress(1, "در حال خواندن پوشه‌ها...")
         files = self.enumerate_files()
