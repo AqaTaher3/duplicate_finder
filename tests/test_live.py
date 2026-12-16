@@ -81,4 +81,36 @@ class LiveTests(TestCase):
             self.scanner.scan(live_destination=self.dest, on_move=stop)
         self.assertEqual(len(self.moves), 1)
         self.assertTrue(next(self.dest.glob("live-*.jsonl")).read_text(encoding="utf-8"))
+        self.assertIn(self.moves[0][1], next(self.dest.glob("report_live_*.txt")).read_text(encoding="utf-8"))
         self.assertEqual(restore_moves(self.moves), (1, []))
+
+    def test_log_tracks_verified_paths_and_renamed_target(self):
+        keeper = self.root / "اصل.mp3"
+        source = self.priority / "آهنگ.mp3"
+        keeper.write_bytes(b"song")
+        source.write_bytes(b"song")
+        self.dest.mkdir()
+        (self.dest / source.name).write_bytes(b"other")
+        messages = []
+        self.scanner.scan(live_destination=self.dest, on_log=messages.append)
+        report = next(self.dest.glob("report_live_*.txt"))
+        self.assertIn(str(report), messages[0])
+        entry = report.read_text(encoding="utf-8").strip()
+        self.assertEqual(messages[1], entry)
+        for path in (source, self.dest / "آهنگ_1.mp3", keeper):
+            self.assertIn(str(path), entry)
+
+    def test_manual_log_excludes_changed_copy(self):
+        from duplicate_finder.core import verify_before_move, build_transfer_report
+        keeper = self.root / "original"
+        source = self.priority / "copy"
+        changed = self.root / "changed"
+        for path in (keeper, source, changed):
+            path.write_bytes(b"song")
+        groups = self.scanner.scan(False).duplicate_groups
+        changed.write_bytes(b"edit")
+        verified = {}
+        self.assertFalse(verify_before_move([str(source)], groups, verified=verified))
+        rows = build_transfer_report([(str(source), str(self.dest / "copy"))], groups,
+                                     verified=verified)
+        self.assertEqual(rows[0]["kept"], [str(keeper)])

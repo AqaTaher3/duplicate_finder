@@ -110,14 +110,14 @@ class DuplicateScanner:
                 self.progress(start + int(span * done / total), f"{label}: {done:,}/{total:,}")
         return output
 
-    def scan(self, detect_similar_names: bool = True, similarity_threshold: float = .86, media=False, *, live_destination=None, on_move=None) -> ScanResult:
+    def scan(self, detect_similar_names: bool = True, similarity_threshold: float = .86, media=False, *, live_destination=None, on_move=None, on_log=None) -> ScanResult:
         self.errors = []
         started = time.perf_counter()
         self.progress(1, "در حال خواندن پوشه‌ها...")
         live = None
         if live_destination:
             from .live import LiveTransfer
-            live = LiveTransfer(self, live_destination, on_move or (lambda move: None))
+            live = LiveTransfer(self, live_destination, on_move or (lambda move: None), on_log)
             if any(Path(root).is_relative_to(live.destination) for root in self.roots):
                 raise ValueError("مقصد انتقال شامل پوشهٔ اسکن است")
             self.excluded_folders.append(os.path.normcase(str(live.destination)))

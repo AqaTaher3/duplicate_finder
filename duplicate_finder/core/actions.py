@@ -42,7 +42,7 @@ def compute_digest(path: str, algorithm: str = "sha256") -> str:
     return h.hexdigest()
 
 
-def verify_before_move(paths, groups, algorithm: str = "sha256") -> list[tuple[str, str]]:
+def verify_before_move(paths, groups, algorithm: str = "sha256", *, verified=None) -> list[tuple[str, str]]:
     """قبل از انتقال، تکراری بودن را با هش تازه ثابت می\u200cکند.
 
     برای هر فایل انتخاب\u200cشده بررسی می\u200cشود که دست\u200cکم یک نسخهٔ *باقی\u200cمانده*
@@ -60,10 +60,10 @@ def verify_before_move(paths, groups, algorithm: str = "sha256") -> list[tuple[s
             continue
         covered.update(f.path for f in members)
         survivors = [f for f in group.files if f.path not in selected]
-        survivor_digests: set[str] = set()
+        survivor_digests: dict[str, list[str]] = {}
         for item in survivors:
             try:
-                survivor_digests.add(compute_digest(item.path, algorithm))
+                survivor_digests.setdefault(compute_digest(item.path, algorithm), []).append(item.path)
             except OSError:
                 pass
         for item in members:
@@ -76,12 +76,14 @@ def verify_before_move(paths, groups, algorithm: str = "sha256") -> list[tuple[s
                 problems.append((item.path, "هیچ نسخه\u200cای از این فایل باقی نمی\u200cماند"))
             elif digest not in survivor_digests:
                 problems.append((item.path, "محتوای هیچ نسخهٔ باقی\u200cمانده\u200cای با این فایل یکسان نیست"))
+            elif verified is not None:
+                verified[item.path] = survivor_digests[digest]
     for path in selected - covered:
         problems.append((path, "در هیچ گروه تکراری\u200cای نیست"))
     return problems
 
 
-def build_transfer_report(moved: list[tuple[str, str]], groups) -> list[dict]:
+def build_transfer_report(moved: list[tuple[str, str]], groups, *, verified=None) -> list[dict]:
     """برای هر فایل منتقل\u200cشده، گزارش می\u200cدهد کدام فایل (یا فایل\u200cها) در همان
     گروه باقی مانده و این یکی از کجا به کجا رفته است.
 
@@ -98,11 +100,20 @@ def build_transfer_report(moved: list[tuple[str, str]], groups) -> list[dict]:
         kept = [f.path for f in group.files if f.path not in moved_originals]
         for original in group_moved:
             rows.append({
-                "kept": kept,
+                "kept": kept if verified is None else verified.get(original, []),
                 "moved_from": original,
                 "moved_to": moved_map[original],
             })
     return rows
+
+
+def format_transfer_entry(index, source, destination, keepers):
+    lines = [f"{index}. منتقل‌شده از: {source}", f"   منتقل‌شده به: {destination}"]
+    for path in keepers:
+        lines.append(f"   نسخهٔ یکسان باقی‌مانده: {path}")
+    if not keepers:
+        lines.append("   مسیر نسخهٔ یکسان تأیید نشد.")
+    return "\n".join(lines)
 
 
 def format_transfer_report(rows: list[dict]) -> str:
@@ -110,11 +121,7 @@ def format_transfer_report(rows: list[dict]) -> str:
         return "هیچ فایلی منتقل نشد."
     lines = [f"گزارش انتقال — {len(rows)} فایل", "=" * 40, ""]
     for index, row in enumerate(rows, 1):
-        kept = row["kept"]
-        kept_text = "، ".join(kept) if kept else "(هیچ نسخه\u200cای باقی نماند)"
-        lines.append(f"{index}. باقی\u200cمانده در مسیر اصلی: {kept_text}")
-        lines.append(f"   منتقل\u200cشده از: {row['moved_from']}")
-        lines.append(f"   منتقل\u200cشده به: {row['moved_to']}")
+        lines.append(format_transfer_entry(index, row["moved_from"], row["moved_to"], row["kept"]))
         lines.append("")
     return "\n".join(lines)
 

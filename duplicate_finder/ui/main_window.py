@@ -249,7 +249,8 @@ class MainWindow(tk.Tk):
                 progress=lambda p,m: self.events.put(("progress",p,m)), cancel_event=self.cancel_event)
             result = scanner.scan(names, self.cfg.similar_name_threshold, media,
                                   live_destination=destination if live else None,
-                                  on_move=lambda pair: self.events.put(("moved", pair)))
+                                  on_move=lambda pair: self.events.put(("moved", pair)),
+                                  on_log=lambda text: self.events.put(("log", text)))
             self.events.put(("done", result))
         except Cancelled: self.events.put(("cancelled",))
         except Exception as exc: self.events.put(("error", str(exc)))
@@ -266,7 +267,8 @@ class MainWindow(tk.Tk):
                     self.last_moves.append(event[1])
                     self.live_count += 1
                     self.summary.set(f"منتقل شد: {self.live_count:,}")
-                    self._log(f"{event[1][0]} → {event[1][1]}")
+                elif event[0] == "log":
+                    self._log(event[1])
                 elif event[0] == "done": self._show(event[1]); self._idle()
                 elif event[0] == "cancelled": self.status.set("اسکن متوقف شد"); self._idle()
                 elif event[0] == "error": messagebox.showerror("خطا", event[1]); self._idle()
@@ -409,7 +411,8 @@ class MainWindow(tk.Tk):
         self.status.set("در حال تأیید تکراری بودن با هش تازه...")
         self.update_idletasks()
         groups = self.result.duplicate_groups if self.result else []
-        problems = verify_before_move(paths, groups, self.cfg.hash_algorithm)
+        verified = {}
+        problems = verify_before_move(paths, groups, self.cfg.hash_algorithm, verified=verified)
         self.status.set("آماده")
         if problems:
             preview = "\n".join(f"• {Path(p).name} — {why}" for p, why in problems[:6])
@@ -445,12 +448,13 @@ class MainWindow(tk.Tk):
 
         report_note = ""
         if moved and self.result:
-            rows = build_transfer_report(moved, self.result.duplicate_groups)
+            rows = build_transfer_report(moved, self.result.duplicate_groups, verified=verified)
             text = format_transfer_report(rows)
             self._log(text)
             try:
                 report_dir = destination
                 report_path = save_transfer_report(text, report_dir)
+                self._log(f"مسیر گزارش انتقال: {report_path}")
                 report_note = f"\n\nگزارش کامل ذخیره شد در:\n{report_path}"
             except Exception as exc:
                 self._log(f"ذخیرهٔ گزارش ناموفق: {exc}")
@@ -538,7 +542,12 @@ class MainWindow(tk.Tk):
         except Exception as exc: messagebox.showerror("بازکردن", str(exc))
 
     def _log(self, text):
-        self.log.config(state="normal"); self.log.insert("end", text + "\n"); self.log.config(state="disabled")
+        follow = self.log.yview()[1] >= .999
+        self.log.config(state="normal")
+        self.log.insert("end", text + "\n")
+        if follow:
+            self.log.see("end")
+        self.log.config(state="disabled")
     @staticmethod
     def fmt_size(value):
         for unit in ("B", "KB", "MB", "GB", "TB"):

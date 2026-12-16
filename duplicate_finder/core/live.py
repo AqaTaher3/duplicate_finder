@@ -1,9 +1,10 @@
 """Incremental, opt-in transfer of verified priority duplicates."""
 import json
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from .actions import move_to_backup
+from .actions import move_to_backup, format_transfer_entry
 
 
 def verify_pair(source, keeper, check):
@@ -30,10 +31,13 @@ def verify_pair(source, keeper, check):
 
 
 class LiveTransfer:
-    def __init__(self, scanner, destination, notify):
+    def __init__(self, scanner, destination, notify, on_log=None):
         self.scanner = scanner
         self.destination = Path(destination).resolve()
         self.report = self.destination / f"live-{uuid4().hex}.jsonl"
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        self.text_report = self.destination / f"report_live_{stamp}_{self.report.stem[-8:]}.txt"
+        self.on_log = on_log or (lambda text: None)
         self.notify = notify
         self.moved = set()
         self.keepers = {}
@@ -51,16 +55,25 @@ class LiveTransfer:
             if dest.resolve() != dest or Path(item.path).is_relative_to(dest):
                 raise OSError("مسیر مقصد تغییر کرده یا نامعتبر است")
             dest.mkdir(parents=True, exist_ok=True)
-            with self.report.open("a", encoding="utf-8") as log:
+            with (self.report.open("a", encoding="utf-8") as log,
+                  self.text_report.open("a", encoding="utf-8") as readable):
                 scanner._check()
                 moves, errors = move_to_backup([item.path], str(dest.parent), dest.name, scanner.resolver)
                 scanner.errors.extend(errors)
                 for src, dst in moves:
                     self.moved.add(src)
                     self.notify((src, dst))
+                    entry = format_transfer_entry(len(self.moved), src, dst, [keeper.path])
+                    if len(self.moved) == 1:
+                        self.on_log(f"مسیر گزارش انتقال فوری: {self.text_report}")
+                    self.on_log(entry)
+                    readable.write(entry + "\n\n")
+                    readable.flush()
                     log.write(json.dumps(dict(source=src, destination=dst, keeper=keeper.path),
                                          ensure_ascii=False) + "\n")
                     log.flush()
                     scanner.engine.cache.forget([src])
         except OSError as exc:
-            scanner.errors.append(f"{item.path}: {exc}")
+            error = f"{item.path}: {exc}"
+            scanner.errors.append(error)
+            self.on_log(f"خطای بررسی، انتقال یا ثبت گزارش: {error}")
