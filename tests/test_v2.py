@@ -106,3 +106,38 @@ class VersionTwo(unittest.TestCase):
         self.assertEqual(window.selected_paths(), [])
         window._invalidate()
         self.assertIsNone(window.result)
+
+    @unittest.skipUnless(os.environ.get("DISPLAY") or os.name == "nt", "desktop required")
+    def test_destination(self):
+        from duplicate_finder.ui import MainWindow
+        from duplicate_finder.services import AppConfig
+        with patch.object(AppConfig, "load", return_value=AppConfig()):
+            window = MainWindow()
+        self.addCleanup(window.destroy)
+        roots = [str(self.root)]
+        window.last_scan_roots = roots
+        self.assertEqual(window.destination(roots), self.root / "backup_deleted")
+        window.destination_var.set(str(self.root))
+        with self.assertRaises(ValueError):
+            window.destination(roots)
+        dest = self.root / "out"
+        dest.mkdir()
+        (dest / "a.txt").write_bytes(b"old")
+        window.destination_var.set(str(dest))
+        window._show(self.duplicates())
+        src = self.root / "a.txt"
+        window._select_paths({str(src)})
+        with patch("duplicate_finder.ui.main_window.HashCache"), \
+             patch("duplicate_finder.ui.main_window.messagebox") as dialogs:
+            dialogs.askyesno.return_value = True
+            window.remove_selected()
+            self.assertFalse(src.exists())
+            self.assertEqual((dest / "a.txt").read_bytes(), b"old")
+            self.assertEqual((dest / "a_1.txt").read_bytes(), b"test")
+            self.assertEqual(len(list(dest.glob("report_*.txt"))), 1)
+            with patch("duplicate_finder.core.scanner.get_logger"), \
+                 patch("duplicate_finder.core.scanner.HashCache", return_value=self.scanner.engine.cache):
+                window._scan_worker(roots, "", [], False, False, dest)
+            self.assertEqual(window.events.queue[-1][1].scanned_files, 1)
+            window.undo()
+            self.assertEqual(src.read_bytes(), b"test")

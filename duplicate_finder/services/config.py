@@ -11,6 +11,7 @@ LOG_PATH = APP_DIR / "duplicate_finder.log"
 @dataclass(slots=True)
 class AppConfig:
     scan_folders: list[str] = field(default_factory=list)
+    transfer_folder: str = ""
     keep_folder: str = ""
     priority_folders: list[str] = field(default_factory=lambda: [""])
     excluded_folders: list[str] = field(default_factory=list)
@@ -34,7 +35,7 @@ class AppConfig:
             for key, value in raw.items():
                 if hasattr(obj, key):
                     setattr(obj, key, value)
-            obj.priority_folders = (list(obj.priority_folders) + ["", "", ""])[:3]
+            obj.priority_folders = [p for p in obj.priority_folders if p.strip()][:1]
             return obj
         except Exception:
             return cls()

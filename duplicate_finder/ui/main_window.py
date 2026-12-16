@@ -50,12 +50,11 @@ class MainWindow(tk.Tk):
 
         special = ttk.LabelFrame(outer, text="پوشه‌های ویژه", padding=8); special.pack(fill="x", pady=8)
         self.keep_var = tk.StringVar(value=self.cfg.keep_folder)
-        stored = list(self.cfg.priority_folders) + ["", "", ""]
-        self.priority_vars = [tk.StringVar(value=stored[i]) for i in range(3)]
-
+        self.priority_var = tk.StringVar(value=next(iter(self.cfg.priority_folders), ""))
+        self.destination_var = tk.StringVar(value=self.cfg.transfer_folder)
         self._folder_row(special, 0, "Keep (محافظت مطلق)", self.keep_var)
-        for index, variable in enumerate(self.priority_vars):
-            self._folder_row(special, index + 1, f"PriorityFolder {index + 1} (انتقال زودتر)", variable)
+        self._folder_row(special, 1, "PriorityFolder (انتقال زودتر)", self.priority_var)
+        self._folder_row(special, 2, "مقصد انتقال فایل‌های تکراری", self.destination_var)
 
         commands = ttk.Frame(outer); commands.pack(fill="x", pady=(0, 8))
         self.scan_btn = ttk.Button(commands, text="شروع اسکن", command=self.start_scan); self.scan_btn.pack(side="left")
@@ -143,7 +142,7 @@ class MainWindow(tk.Tk):
                 messagebox.showerror("Excel", str(exc))
 
     def _folder_row(self, parent, row, label, variable):
-        ttk.Label(parent, text=label, width=22).grid(row=row, column=0, sticky="w", pady=3)
+        ttk.Label(parent, text=label, width=29).grid(row=row, column=0, sticky="w", pady=3)
         ttk.Entry(parent, textvariable=variable).grid(row=row, column=1, sticky="ew", pady=3)
         ttk.Button(parent, text="انتخاب", command=lambda v=variable: self.pick_special(v)).grid(row=row, column=2, padx=4)
         ttk.Button(parent, text="×", width=3, command=lambda v=variable: v.set("")).grid(row=row, column=3)
@@ -170,7 +169,23 @@ class MainWindow(tk.Tk):
     def remove_folder(self):
         for i in reversed(self.folder_list.curselection()): self.folder_list.delete(i)
     def priority_folders(self) -> list[str]:
-        return [v.get().strip() for v in self.priority_vars if v.get().strip()]
+        value = self.priority_var.get().strip()
+        return [value] if value else []
+
+    def destination(self, roots):
+        value = self.destination_var.get().strip()
+        if value:
+            path = Path(value).expanduser()
+            if not path.is_absolute():
+                raise ValueError("مسیر کامل پوشهٔ مقصد را وارد کنید.")
+        else:
+            path = Path(roots[0]) / self.cfg.backup_folder_name
+        path = path.resolve()
+        if any(Path(root).resolve().is_relative_to(path) for root in roots):
+            raise ValueError("مقصد نمی‌تواند خود پوشهٔ اسکن یا والد آن باشد.")
+        if path.exists() and not path.is_dir():
+            raise ValueError("مسیر مقصد به یک فایل اشاره می‌کند.")
+        return path
 
     def pick_special(self, variable):
         p = filedialog.askdirectory(parent=self)
@@ -184,6 +199,10 @@ class MainWindow(tk.Tk):
                 "حداقل یک پوشه برای اسکن انتخاب کن.",
             )
 
+        try:
+            destination = self.destination(roots)
+        except (ValueError, OSError, RuntimeError) as exc:
+            return messagebox.showwarning("مقصد انتقال", str(exc))
         self.last_scan_roots = roots.copy()
         self.last_priority_folders = self.priority_folders()
         self.cancel_event.clear()
@@ -191,13 +210,13 @@ class MainWindow(tk.Tk):
         self.cancel_btn.config(state="normal")
         self.progress["value"] = 0; self._clear(); self.status.set("شروع اسکن...")
         self.cfg.media = self.media.get()
-        args = (roots, self.keep_var.get(), self.last_priority_folders, self.similar_var.get(), self.cfg.media)
+        args = (roots, self.keep_var.get(), self.last_priority_folders, self.similar_var.get(), self.cfg.media, destination)
         threading.Thread(target=self._scan_worker, args=args, daemon=True).start()
 
-    def _scan_worker(self, roots, keep, priority, names, media):
+    def _scan_worker(self, roots, keep, priority, names, media, destination):
         try:
             scanner = DuplicateScanner(roots, keep_folder=keep, priority_folders=priority,
-                excluded_folders=self.cfg.excluded_folders, excluded_extensions=self.cfg.excluded_extensions,
+                excluded_folders=[*self.cfg.excluded_folders, str(destination)], excluded_extensions=self.cfg.excluded_extensions,
                 min_size=self.cfg.min_size_bytes, workers=self.cfg.workers, algorithm=self.cfg.hash_algorithm,
                 include_hidden=self.cfg.include_hidden, backup_name=self.cfg.backup_folder_name,
                 progress=lambda p,m: self.events.put(("progress",p,m)), cancel_event=self.cancel_event)
@@ -334,22 +353,13 @@ class MainWindow(tk.Tk):
                 f"حداقل یک نسخه باید باقی بماند. نمونه:\n\n{preview}",
             )
 
-        # ابتدا از پوشه‌های فعلی UI استفاده می‌کنیم. اگر کاربر بعد از اسکن
-        # لیست را پاک کرده باشد، مسیرهای آخرین اسکن استفاده می‌شوند.
-        roots = list(self.folder_list.get(0, "end")) or self.last_scan_roots
-
-        if not roots:
-            return messagebox.showwarning(
-                "پوشه مقصد",
-                "هیچ پوشه اصلی برای ساخت backup_deleted مشخص نیست.\n"
-                "ابتدا حداقل یک پوشه اسکن اضافه کن و دوباره اسکن را اجرا کن.",
-            )
-        backup_root = roots[0]
-        if not Path(backup_root).is_dir():
-            return messagebox.showerror(
-                "پوشه نامعتبر",
-                f"پوشه اصلی وجود ندارد یا قابل دسترسی نیست:\n{backup_root}",
-            )
+        try:
+            destination = self.destination(self.last_scan_roots)
+            for group in self.result.duplicate_groups:
+                if any(Path(item.path).is_relative_to(destination) for item in group.files):
+                    raise ValueError("مقصد جدید شامل نتایج اسکن است. دوباره اسکن کنید.")
+        except (ValueError, OSError, RuntimeError) as exc:
+            return messagebox.showwarning("مقصد انتقال", str(exc))
 
         self.status.set("در حال تأیید تکراری بودن با هش تازه...")
         self.update_idletasks()
@@ -372,16 +382,14 @@ class MainWindow(tk.Tk):
         if not messagebox.askyesno(
             "تأیید",
             f"{len(paths)} فایل به پوشه پشتیبان منتقل شود؟\n\n"
-            f"پوشه پشتیبان داخل این مسیر ساخته می‌شود:\n{backup_root}",
+            f"مقصد نهایی انتقال:\n{destination}",
         ):
             return
 
-        moved, errors = move_to_backup(
-            paths,
-            backup_root,
-            self.cfg.backup_folder_name,
-            resolver,
-        )
+        try:
+            moved, errors = move_to_backup(paths, str(destination.parent), destination.name, resolver)
+        except OSError as exc:
+            return messagebox.showerror("مقصد انتقال", str(exc))
         if moved:
             try:
                 HashCache().forget([original for original, _ in moved])
@@ -396,7 +404,7 @@ class MainWindow(tk.Tk):
             text = format_transfer_report(rows)
             self._log(text)
             try:
-                report_dir = Path(backup_root) / self.cfg.backup_folder_name
+                report_dir = destination
                 report_path = save_transfer_report(text, report_dir)
                 report_note = f"\n\nگزارش کامل ذخیره شد در:\n{report_path}"
             except Exception as exc:
@@ -448,6 +456,7 @@ class MainWindow(tk.Tk):
         n = delete_empty_folders(
             roots,
             self.cfg.backup_folder_name,
+            self.destination_var.get().strip(),
         )
         messagebox.showinfo(
             "پوشه‌های خالی",
@@ -492,4 +501,5 @@ class MainWindow(tk.Tk):
         return f"{value:.1f} PB"
     def close(self):
         self.cancel_event.set(); self.cfg.scan_folders = list(self.folder_list.get(0, "end")); self.cfg.keep_folder = self.keep_var.get()
-        self.cfg.priority_folders = [v.get() for v in self.priority_vars]; self.cfg.detect_similar_names = self.similar_var.get(); self.cfg.window_geometry = self.geometry(); self.cfg.save(); self.destroy()
+        self.cfg.transfer_folder = self.destination_var.get().strip()
+        self.cfg.priority_folders = self.priority_folders(); self.cfg.detect_similar_names = self.similar_var.get(); self.cfg.window_geometry = self.geometry(); self.cfg.save(); self.destroy()

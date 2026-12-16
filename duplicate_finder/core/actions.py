@@ -124,9 +124,10 @@ def save_transfer_report(text: str, backup_root, filename: str | None = None) ->
     backup = Path(backup_root)
     backup.mkdir(parents=True, exist_ok=True)
     if not filename:
-        filename = f"report_{datetime.datetime.now():%Y%m%d_%H%M%S}.txt"
+        filename = f"report_{datetime.datetime.now():%Y%m%d_%H%M%S_%f}.txt"
     target = backup / filename
-    target.write_text(text, encoding="utf-8")
+    with target.open("x", encoding="utf-8") as stream:
+        stream.write(text)
     return target
 
 
@@ -143,10 +144,13 @@ def restore_moves(moves: Iterable[tuple[str, str]]) -> tuple[int, list[str]]:
             errors.append(f"{backup}: {exc}")
     return restored, errors
 
-def delete_empty_folders(roots: Iterable[str], backup_name: str) -> int:
+def delete_empty_folders(roots: Iterable[str], backup_name: str, destination: str = "") -> int:
+    protected = Path(destination).expanduser().resolve() if destination else None
     count = 0
     for root in roots:
         for current, _, _ in os.walk(root, topdown=False):
+            if protected and Path(current).resolve().is_relative_to(protected):
+                continue
             if os.path.basename(current).casefold() == backup_name.casefold() or os.path.abspath(current) == os.path.abspath(root):
                 continue
             try:
