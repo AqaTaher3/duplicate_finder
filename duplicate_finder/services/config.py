@@ -19,6 +19,8 @@ class AppConfig:
     workers: int = max(2, min(8, os.cpu_count() or 4))
     hash_algorithm: str = "sha256"
     detect_similar_names: bool = True
+    dark: bool = False
+    media: bool = False
     similar_name_threshold: float = 0.86
     include_hidden: bool = False
     backup_folder_name: str = "backup_deleted"

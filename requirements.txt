@@ -1,4 +1,2 @@
-# Runtime uses only the Python standard library.
-# Optional build/test tools:
-pytest>=8.0
-pyinstaller>=6.0
+opencv-python-headless>=4.10,<6
+openpyxl>=3.1,<4

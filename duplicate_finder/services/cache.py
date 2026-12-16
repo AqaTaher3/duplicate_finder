@@ -1,4 +1,5 @@
 from __future__ import annotations
+from contextlib import closing
 import sqlite3, threading
 from pathlib import Path
 from .config import CACHE_PATH
@@ -8,7 +9,7 @@ class HashCache:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self._local = threading.local()
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS hashes(
                 path TEXT NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
                 algorithm TEXT NOT NULL, digest TEXT NOT NULL,

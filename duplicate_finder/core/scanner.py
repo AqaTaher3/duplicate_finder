@@ -1,5 +1,6 @@
 from __future__ import annotations
 import os, threading, time
+from itertools import islice
 from stat import S_ISREG
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -87,20 +88,25 @@ class DuplicateScanner:
         output: dict[str, str] = {}
         total = max(1, len(items))
         with ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="duplicate-hash") as executor:
-            futures = {executor.submit(method, item): item for item in items}
-            for done, future in enumerate(as_completed(futures), 1):
+            pending = iter(items)
+            done = 0
+            while batch := list(islice(pending, self.workers * 16)):
                 self._check()
-                item = futures[future]
-                try:
-                    output[item.path] = future.result()
-                except Cancelled:
-                    raise
-                except Exception as exc:
-                    self.errors.append(f"{item.path}: {exc}")
-                self.progress(start + int(span * done / total), f"{label}: {done:,}/{len(items):,}")
+                futures = {executor.submit(method, item): item for item in batch}
+                for future in as_completed(futures):
+                    self._check()
+                    item = futures[future]
+                    try:
+                        output[item.path] = future.result()
+                    except Cancelled:
+                        raise
+                    except Exception as exc:
+                        self.errors.append(f"{item.path}: {exc}")
+                    done += 1
+                self.progress(start + int(span * done / total), f"{label}: {done:,}/{total:,}")
         return output
 
-    def scan(self, detect_similar_names: bool = True, similarity_threshold: float = .86) -> ScanResult:
+    def scan(self, detect_similar_names: bool = True, similarity_threshold: float = .86, media=False) -> ScanResult:
         self.errors = []
         started = time.perf_counter()
         self.progress(1, "در حال خواندن پوشه‌ها...")
@@ -128,8 +134,14 @@ class DuplicateScanner:
         # گروه‌هایی که انتقالشان خودکار است اول نمایش داده می‌شوند.
         groups.sort(key=lambda g: (0 if g.auto_removals else 1, -g.files[0].size, g.keeper.path.casefold()))
         similar = find_similar(files, similarity_threshold) if detect_similar_names else []
+        visual = []
+        if media:
+            from .media import find_media
+            self.progress(92, "بررسی تصویر و ویدئو…")
+            visual = find_media(files, self._check, self.errors)
+        self._check()
         elapsed = time.perf_counter() - started
         self.progress(100, "اسکن کامل شد")
         self.logger.info("scan files=%s exact_groups=%s similar_groups=%s errors=%s elapsed=%.2f",
                          len(files), len(groups), len(similar), len(self.errors), elapsed)
-        return ScanResult(groups, similar, len(files), len(candidates), self.engine.cache_hits, self.errors, elapsed)
+        return ScanResult(groups, similar, len(files), len(candidates), self.engine.cache_hits, self.errors, elapsed, visual)

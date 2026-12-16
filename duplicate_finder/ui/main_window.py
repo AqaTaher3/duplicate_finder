@@ -14,7 +14,7 @@ class MainWindow(tk.Tk):
     def __init__(self):
         super().__init__()
         self.cfg = AppConfig.load()
-        self.title("Duplicate Finder — Modular")
+        self.title("Duplicate Finder 2.0")
         self.geometry(self.cfg.window_geometry)
         self.minsize(900, 600)
         self.protocol("WM_DELETE_WINDOW", self.close)
@@ -30,6 +30,15 @@ class MainWindow(tk.Tk):
 
     def _build(self):
         outer = ttk.Frame(self, padding=10); outer.pack(fill="both", expand=True)
+        header = ttk.Frame(outer)
+        header.pack(fill="x", pady=(0, 8))
+        ttk.Label(header, text="Duplicate Finder   2.0", font=("Segoe UI", 15, "bold")).pack(side="left")
+        self.summary = tk.StringVar(value="پوشه‌ها را انتخاب کنید")
+        ttk.Label(header, textvariable=self.summary).pack(side="left", padx=18)
+        self.dark = tk.BooleanVar(value=self.cfg.dark)
+        self.media = tk.BooleanVar(value=self.cfg.media)
+        ttk.Checkbutton(header, text="تم تیره", variable=self.dark, command=self.theme).pack(side="right")
+        ttk.Checkbutton(header, text="عکس و ویدئوی مشابه", variable=self.media).pack(side="right")
         top = ttk.LabelFrame(outer, text="پوشه‌های اسکن", padding=8); top.pack(fill="x")
         self.folder_list = tk.Listbox(top, height=4, selectmode="extended")
         self.folder_list.pack(side="left", fill="x", expand=True)
@@ -62,16 +71,76 @@ class MainWindow(tk.Tk):
         self.progress = ttk.Progressbar(outer, maximum=100); self.progress.pack(fill="x")
         self.status = tk.StringVar(value="آماده")
         ttk.Label(outer, textvariable=self.status).pack(anchor="w", pady=4)
-        notebook = ttk.Notebook(outer); notebook.pack(fill="both", expand=True)
+        self.notebook = notebook = ttk.Notebook(outer); notebook.pack(fill="both", expand=True)
         exact_tab = ttk.Frame(notebook); similar_tab = ttk.Frame(notebook); log_tab = ttk.Frame(notebook)
         notebook.add(exact_tab, text="تکراری دقیق"); notebook.add(similar_tab, text="نام مشابه"); notebook.add(log_tab, text="گزارش")
         self.exact_tree = self._tree(exact_tab); self.similar_tree = self._tree(similar_tab)
+        visual_tab = ttk.Frame(notebook)
+        notebook.insert(2, visual_tab, text="رسانهٔ مشابه")
+        self.media_tree = self._tree(visual_tab)
+        self.trees = (self.exact_tree, self.similar_tree, self.media_tree)
         self.log = tk.Text(log_tab, wrap="word", state="disabled"); self.log.pack(fill="both", expand=True)
         bottom = ttk.Frame(outer); bottom.pack(fill="x", pady=(8, 0))
+        ttk.Button(bottom, text="پیش‌نمایش", command=self.preview).pack(side="left")
+        ttk.Button(bottom, text="Excel", command=self.export).pack(side="left", padx=5)
+        self.theme()
         ttk.Button(bottom, text="بازکردن فایل", command=self.open_selected).pack(side="left")
         ttk.Button(bottom, text="بازکردن پوشه", command=self.open_parent).pack(side="left", padx=5)
         ttk.Button(bottom, text="حذف پوشه‌های خالی", command=self.remove_empty).pack(side="right")
         ttk.Button(bottom, text="پاک‌کردن کش هش", command=self.clear_cache).pack(side="right", padx=5)
+
+    def theme(self):
+        self.cfg.dark = dark = self.dark.get()
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        bg, panel, fg = ("#101827", "#203149", "#eef6ff") if dark else ("#eef3fa", "#ffffff", "#142940")
+        self.configure(bg=bg)
+        style.configure(".", background=bg, foreground=fg, fieldbackground=panel)
+        style.configure("Treeview", background=panel, rowheight=27)
+        style.configure("Treeview.Heading", background=bg, foreground=fg)
+        style.configure("TProgressbar", background="#0f988e", troughcolor=panel)
+        style.configure("TEntry", foreground=fg, fieldbackground=panel, insertcolor=fg)
+        for key in ("TButton", "TCheckbutton", "TNotebook.Tab", "Treeview", "Treeview.Heading"):
+            state = "selected" if key in ("TNotebook.Tab", "Treeview") else "active"
+            style.map(key, background=[(state, "#126a92")], foreground=[("disabled", "#8796a8"), (state, "white")])
+        for widget in (self.folder_list, self.log):
+            widget.configure(bg=panel, fg=fg)
+        colors = ("#153f39", "#532d40", "#493e25") if dark else ("#e9f7ec", "#ffe3e3", "#fff6e0")
+        for tree in self.trees:
+            for tag, color in zip(("keep", "auto", "manual"), colors):
+                tree.tag_configure(tag, background=color)
+
+    def preview(self):
+        paths = self.selected_paths()
+        if not paths:
+            return messagebox.showinfo("پیش‌نمایش", "یک فایل انتخاب کنید.")
+        path = Path(paths[0])
+        try:
+            from duplicate_finder.core.media import thumbnail, IMAGES, VIDEOS
+            win = tk.Toplevel(self)
+            win.title(path.name)
+            ttk.Label(win, text=f"{path}  •  {self.fmt_size(path.stat().st_size)}",
+                      wraplength=680, padding=12).pack()
+            if path.suffix.lower() in IMAGES | VIDEOS:
+                win.photo = tk.PhotoImage(data=thumbnail(str(path)))
+                ttk.Label(win, image=win.photo).pack()
+            elif path.suffix.lower() in {".txt", ".md", ".csv", ".log", ".py", ".json"}:
+                with path.open(encoding="utf-8", errors="replace") as stream:
+                    ttk.Label(win, text=stream.read(1600), wraplength=640).pack()
+        except Exception as exc:
+            messagebox.showerror("پیش‌نمایش", str(exc))
+
+    def export(self):
+        if not self.result:
+            return messagebox.showinfo("Excel", "ابتدا اسکن کنید.")
+        path = filedialog.asksaveasfilename(defaultextension=".xlsx", filetypes=[("Excel", "*.xlsx")])
+        if path:
+            try:
+                from duplicate_finder.services.report import export_excel
+                export_excel(self.result, path)
+                self.status.set(f"گزارش ذخیره شد — {path}")
+            except Exception as exc:
+                messagebox.showerror("Excel", str(exc))
 
     def _folder_row(self, parent, row, label, variable):
         ttk.Label(parent, text=label, width=22).grid(row=row, column=0, sticky="w", pady=3)
@@ -86,8 +155,11 @@ class MainWindow(tk.Tk):
         tree.heading("#0", text="گروه"); widths = (145, 220, 100, 80, 600)
         labels = ("وضعیت", "نام", "حجم", "اولویت", "مسیر")
         for col, label, width in zip(cols, labels, widths): tree.heading(col, text=label); tree.column(col, width=width, anchor="w")
+        scroll = ttk.Scrollbar(parent, command=tree.yview)
+        scroll.pack(side="right", fill="y")
+        tree.configure(yscrollcommand=scroll.set)
         tree.column("#0", width=70); tree.pack(fill="both", expand=True)
-        tree.bind("<Double-1>", lambda _e: self.open_selected())
+        tree.bind("<Double-1>", lambda _e: self.preview())
         tree.bind("<Button-1>", lambda _e, t=tree: self._mark_active(t), add="+")
         tree.bind("<FocusIn>", lambda _e, t=tree: self._mark_active(t), add="+")
         return tree
@@ -118,16 +190,18 @@ class MainWindow(tk.Tk):
         self.scan_btn.config(state="disabled")
         self.cancel_btn.config(state="normal")
         self.progress["value"] = 0; self._clear(); self.status.set("شروع اسکن...")
-        threading.Thread(target=self._scan_worker, args=(roots,), daemon=True).start()
+        self.cfg.media = self.media.get()
+        args = (roots, self.keep_var.get(), self.last_priority_folders, self.similar_var.get(), self.cfg.media)
+        threading.Thread(target=self._scan_worker, args=args, daemon=True).start()
 
-    def _scan_worker(self, roots):
+    def _scan_worker(self, roots, keep, priority, names, media):
         try:
-            scanner = DuplicateScanner(roots, keep_folder=self.keep_var.get(), priority_folders=self.priority_folders(),
+            scanner = DuplicateScanner(roots, keep_folder=keep, priority_folders=priority,
                 excluded_folders=self.cfg.excluded_folders, excluded_extensions=self.cfg.excluded_extensions,
                 min_size=self.cfg.min_size_bytes, workers=self.cfg.workers, algorithm=self.cfg.hash_algorithm,
                 include_hidden=self.cfg.include_hidden, backup_name=self.cfg.backup_folder_name,
                 progress=lambda p,m: self.events.put(("progress",p,m)), cancel_event=self.cancel_event)
-            result = scanner.scan(self.similar_var.get(), self.cfg.similar_name_threshold)
+            result = scanner.scan(names, self.cfg.similar_name_threshold, media)
             self.events.put(("done", result))
         except Cancelled: self.events.put(("cancelled",))
         except Exception as exc: self.events.put(("error", str(exc)))
@@ -145,13 +219,17 @@ class MainWindow(tk.Tk):
         self.after(100, self._poll)
     def _idle(self): self.scan_btn.config(state="normal"); self.cancel_btn.config(state="disabled")
     def _clear(self):
+        self.result = None
+        self.summary.set("")
         self.row_paths.clear(); self.active_tree = None
-        for tree in (self.exact_tree, self.similar_tree):
+        for tree in self.trees:
             for item in tree.get_children(): tree.delete(item)
         self.log.config(state="normal"); self.log.delete("1.0", "end"); self.log.config(state="disabled")
 
     def _show(self, result: ScanResult):
         self.result = result; self._fill(self.exact_tree, result.duplicate_groups); self._fill(self.similar_tree, result.similar_groups)
+        self._fill(self.media_tree, result.media_groups)
+        self.summary.set(f"{result.scanned_files:,} فایل  •  {len(result.media_groups):,} گروه رسانه  •  {result.elapsed_seconds:.1f} ثانیه")
         auto = sum(len(g.auto_removals) for g in result.duplicate_groups)
         manual = sum(len(g.manual_removals) for g in result.duplicate_groups)
         reclaim = sum(sum(x.size for x in g.suggested_removals) for g in result.duplicate_groups)
@@ -169,7 +247,9 @@ class MainWindow(tk.Tk):
             manual = {f.path for f in group.manual_removals}
             for info in group.files:
                 label = PriorityResolver.rank_label(info.priority, count)
-                if info.protected:
+                if not group.exact:
+                    status, tag = "فقط بررسی", "manual"
+                elif info.protected:
                     status, tag = "Keep — محافظت‌شده", "keep"
                 elif info.path in auto:
                     status, tag = "انتقال خودکار", "auto"
@@ -179,34 +259,28 @@ class MainWindow(tk.Tk):
                     status, tag = "نگه‌دار", "keep"
                 else:
                     status, tag = "—", "keep"
-                iid = tree.insert(parent, "end", values=(status, Path(info.path).name, self.fmt_size(info.size), label, info.path), tags=(tag,))
+                iid = tree.insert(parent, "end", iid=f"file-{len(self.row_paths)}", values=(status, Path(info.path).name, self.fmt_size(info.size), label, info.path), tags=(tag,))
                 self.row_paths[iid] = info.path
             tree.item(parent, open=True)
-        tree.tag_configure("keep", background="#e9f7ec")
-        tree.tag_configure("auto", background="#ffe3e3")
-        tree.tag_configure("manual", background="#fff6e0")
-
     def _active_tree(self):
-        """آخرین درختی که کاربر واقعاً در آن انتخاب کرده است.
-
-        از focus_get() استفاده نمی\u200cکنیم چون با کلیک روی دکمه، فوکوس به خود
-        دکمه منتقل می\u200cشود و همیشه exact_tree برمی\u200cگشت.
-        """
-        return self.active_tree or self.exact_tree
+        index = self.notebook.index("current")
+        return self.trees[index] if index < len(self.trees) else None
 
     def _mark_active(self, tree):
         """یک درخت فعال می\u200cشود و انتخاب درخت دیگر پاک می\u200cشود تا انتخاب کهنه نماند."""
         if self.active_tree is tree:
             return
         self.active_tree = tree
-        for other in (self.exact_tree, self.similar_tree):
+        for other in self.trees:
             if other is not tree:
                 other.selection_remove(*other.selection())
 
     def selected_paths(self):
         tree = self._active_tree()
+        if tree is None: return []
         return [self.row_paths[i] for i in tree.selection() if i in self.row_paths]
     def _select_paths(self, paths: set[str]):
+        self.notebook.select(0)
         self._mark_active(self.exact_tree)
         ids = [iid for iid, p in self.row_paths.items() if p in paths and self.exact_tree.exists(iid)]
         self.exact_tree.selection_set(ids)
@@ -248,14 +322,8 @@ class MainWindow(tk.Tk):
                 "فایل‌های داخل Keep محافظت شده‌اند و منتقل نمی‌شوند.",
             )
 
-        from_similar = self._active_tree() is self.similar_tree
-        if from_similar and not messagebox.askyesno(
-            "هشدار — نام مشابه",
-            "این فایل\u200cها از تب «نام مشابه» انتخاب شده\u200cاند.\n"
-            "شباهت اینجا فقط بر اساس *نام* است و محتوای فایل\u200cها مقایسه نشده.\n\n"
-            "یعنی ممکن است اصلاً تکراری نباشند. ادامه می\u200cدهی؟",
-        ):
-            return
+        if self._active_tree() is not self.exact_tree:
+            return messagebox.showwarning("انتقال", "انتقال فقط از تب تکراری دقیق مجاز است.")
 
         emptied = self._groups_left_empty(set(paths))
         if emptied:
@@ -286,7 +354,7 @@ class MainWindow(tk.Tk):
         self.status.set("در حال تأیید تکراری بودن با هش تازه...")
         self.update_idletasks()
         groups = self.result.duplicate_groups if self.result else []
-        problems = verify_before_move(paths, groups, self.cfg.hash_algorithm) if not from_similar else []
+        problems = verify_before_move(paths, groups, self.cfg.hash_algorithm)
         self.status.set("آماده")
         if problems:
             preview = "\n".join(f"• {Path(p).name} — {why}" for p, why in problems[:6])
@@ -319,7 +387,8 @@ class MainWindow(tk.Tk):
                 HashCache().forget([original for original, _ in moved])
             except Exception as exc:
                 self._log(f"پاک\u200cسازی کش ناموفق: {exc}")
-        self.last_moves = moved; self.undo_btn.config(state="normal" if moved else "disabled")
+        if moved: self.last_moves = moved
+        self.undo_btn.config(state="normal" if self.last_moves else "disabled")
 
         report_note = ""
         if moved and self.result:
@@ -335,18 +404,22 @@ class MainWindow(tk.Tk):
 
         messagebox.showinfo("نتیجه", f"{len(moved)} فایل منتقل شد.\nخطا: {len(errors)}{report_note}")
         if errors: self._log("\n".join(errors))
-        for iid, path in list(self.row_paths.items()):
-            if any(path == original for original, _ in moved):
-                for tree in (self.exact_tree, self.similar_tree):
-                    if tree.exists(iid): tree.delete(iid)
-                self.row_paths.pop(iid, None)
+        if moved:
+            self._invalidate()
+
+    def _invalidate(self):
+        self.result = None
+        self.row_paths.clear()
+        for tree in self.trees:
+            tree.delete(*tree.get_children())
+        self.summary.set("برای به‌روزرسانی نتایج دوباره اسکن کنید")
 
     def _groups_left_empty(self, selected: set[str]) -> list[str]:
         """گروه‌هایی که با این انتخاب هیچ نسخه‌ای از فایل باقی نمی‌ماند."""
         if not self.result:
             return []
         blocked = []
-        for group in self.result.duplicate_groups + self.result.similar_groups:
+        for group in self.result.duplicate_groups:
             if not any(f.path in selected for f in group.files):
                 continue
             if not group.survivors(selected):
@@ -356,7 +429,13 @@ class MainWindow(tk.Tk):
     def undo(self):
         if not self.last_moves: return
         restored, errors = restore_moves(self.last_moves)
-        self.last_moves = []; self.undo_btn.config(state="disabled")
+        self.last_moves = [(src, dst) for src, dst in self.last_moves if os.path.lexists(dst)]
+        if not self.last_moves:
+            self.undo_btn.config(state="disabled")
+        if restored:
+            self._invalidate()
+        if errors:
+            self._log("\n".join(errors))
         messagebox.showinfo("بازگردانی", f"{restored} فایل بازگردانده شد.\nخطا: {len(errors)}")
     def remove_empty(self):
         roots = list(self.folder_list.get(0, "end")) or self.last_scan_roots

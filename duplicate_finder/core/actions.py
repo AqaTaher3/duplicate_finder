@@ -23,7 +23,7 @@ def move_to_backup(paths: Iterable[str], scan_root: str, backup_name: str, resol
             src = Path(raw)
             target = backup / src.name
             index = 1
-            while target.exists():
+            while os.path.lexists(target):
                 target = backup / f"{src.stem}_{index}{src.suffix}"
                 index += 1
             shutil.move(str(src), str(target))
@@ -135,6 +135,8 @@ def restore_moves(moves: Iterable[tuple[str, str]]) -> tuple[int, list[str]]:
     for original, backup in reversed(list(moves)):
         try:
             Path(original).parent.mkdir(parents=True, exist_ok=True)
+            if os.path.lexists(original):
+                raise FileExistsError(original)
             shutil.move(backup, original)
             restored += 1
         except Exception as exc:

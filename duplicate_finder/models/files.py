@@ -100,3 +100,4 @@ class ScanResult:
     cache_hits: int = 0
     errors: list[str] = field(default_factory=list)
     elapsed_seconds: float = 0.0
+    media_groups: list[DuplicateGroup] = field(default_factory=list)
