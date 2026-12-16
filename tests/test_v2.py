@@ -21,7 +21,7 @@ class VersionTwo(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.addCleanup(gc.collect)
-        self.base = Path(temp.name)
+        self.base = Path(temp.name).resolve()
         self.root = self.base / "scan"
         self.root.mkdir()
         with patch("duplicate_finder.core.scanner.get_logger"):

@@ -51,7 +51,7 @@ class DuplicateScanner:
         files: list[FileInfo] = []
         seen: set[str] = set()
         def record_error(exc: OSError) -> None:
-            self.errors.append(str(exc))
+            self.errors.append(f"{exc.filename}: {exc.strerror}" if exc.filename else str(exc))
 
         for root in self.roots:
             self._check()
